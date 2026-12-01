@@ -1,0 +1,11 @@
+/.build-tools/
+/work/
+/evidence/
+/docs/superpowers/
+/android/.gradle/
+/android/**/build/
+/android/local.properties
+__pycache__/
+*.pyc
+*.bak
+*.tmp

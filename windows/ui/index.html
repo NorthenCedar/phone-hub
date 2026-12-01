@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <title>手机互通</title>
+  <link rel="stylesheet" href="gallery.css">
+  <script defer src="gallery.js"></script>
+</head>
+<body>
+  <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="icon-back" viewBox="0 0 24 24"><path d="m11 6-6 6 6 6M5 12h15"/></symbol>
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 5v5h-5m4.8 0a8 8 0 1 1-8-6"/></symbol>
+    <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 19V6h6l3 3h9v10Z"/></symbol>
+    <symbol id="icon-file" viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6zm8 0v5h5m-10 5h7m-7 4h4"/></symbol>
+    <symbol id="icon-image" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14"/><circle cx="15.5" cy="9.5" r="1.5"/><path d="m4 17 6-6 7 7"/></symbol>
+    <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="9" y="8" width="11" height="13"/><path d="M6 16H4V3h11v2"/></symbol>
+    <symbol id="icon-open" viewBox="0 0 24 24"><path d="M15 15v5H4V9h5m2 4 9-9m-6 0h6v6"/></symbol>
+    <symbol id="icon-save" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M5 16v4h14v-4"/></symbol>
+    <symbol id="icon-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M5 16v4h14v-4"/></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="icon-list" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="icon-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  </svg>
+  <div class="app">
+    <aside class="rail" aria-label="相册和文件">
+      <div class="rail-chrome" data-drag>
+        <div class="traffic" role="group" aria-label="窗口控制">
+          <button type="button" data-command="close" class="light red" title="关闭窗口" aria-label="关闭窗口"></button>
+          <button type="button" data-command="minimize" class="light yellow" title="最小化" aria-label="最小化"></button>
+          <button type="button" data-command="maximize" class="light green" title="最大化" aria-label="最大化"></button>
+        </div>
+        <div class="brand">
+          <span id="brand-slot" hidden></span>
+          <strong>手机互通</strong>
+        </div>
+      </div>
+      <div id="album-label" class="rail-label">相册</div>
+      <div id="albums" class="albums" role="group" aria-labelledby="album-label"></div>
+      <div class="rail-label file-label">文件</div>
+      <nav class="locations" aria-label="共享存储">
+        <button type="button" data-command="all-files" id="root"><svg aria-hidden="true"><use href="#icon-folder"/></svg>全部文件</button>
+        <button type="button" data-command="downloads" id="downloads"><svg aria-hidden="true"><use href="#icon-save"/></svg>下载</button>
+      </nav>
+    </aside>
+    <main class="workspace">
+      <header class="top" data-drag>
+        <button type="button" id="parent" class="button parent" data-command="parent" title="上一级" aria-label="上一级" hidden><svg aria-hidden="true"><use href="#icon-back"/></svg></button>
+        <h1 id="path">所有照片</h1>
+        <div class="search-box">
+          <svg class="search-icon" aria-hidden="true"><use href="#icon-search"/></svg>
+          <input id="search" type="text" placeholder="搜索… (Ctrl+F)" aria-label="搜索当前列表" autocomplete="off" spellcheck="false">
+          <button type="button" id="search-clear" class="search-clear" title="清除搜索" aria-label="清除搜索" hidden><svg aria-hidden="true"><use href="#icon-close"/></svg></button>
+        </div>
+        <div class="view-toggle" id="view-toggle" role="group" aria-label="视图切换">
+          <button type="button" id="view-list" class="view-btn" data-view="list" aria-pressed="true" title="列表视图" aria-label="列表视图"><svg aria-hidden="true"><use href="#icon-list"/></svg></button>
+          <button type="button" id="view-grid" class="view-btn" data-view="grid" aria-pressed="false" title="网格缩略图视图" aria-label="网格缩略图视图"><svg aria-hidden="true"><use href="#icon-grid"/></svg></button>
+        </div>
+        <button type="button" id="upload" class="button upload" data-command="upload" title="选择电脑文件传到手机"><svg aria-hidden="true"><use href="#icon-upload"/></svg>传到手机</button>
+        <button type="button" id="refresh" class="button refresh" data-command="refresh"><svg aria-hidden="true"><use href="#icon-refresh"/></svg>刷新</button>
+      </header>
+      <section class="work-panels" id="panels" aria-label="浏览与预览">
+        <div id="gallery" class="card gallery" role="grid" aria-label="手机照片和文件" aria-colcount="2" aria-rowcount="1" tabindex="0">
+          <div class="columns" role="row" aria-rowindex="1">
+            <div role="columnheader">名称</div><div id="column-detail" role="columnheader">照片时间</div>
+          </div>
+          <div id="file-scroll" class="file-scroll">
+            <div id="file-space" class="file-space">
+              <div id="rows" class="rows" role="rowgroup"></div>
+            </div>
+          </div>
+        </div>
+        <div id="splitter" class="splitter" role="separator" aria-label="调整预览区宽度" aria-orientation="vertical" aria-valuemin="228" tabindex="0"></div>
+        <aside class="card preview" aria-label="预览">
+          <h2 id="preview-heading">预览</h2>
+          <div class="preview-stage" id="preview-stage">
+            <div class="empty" id="preview-empty">
+              <svg aria-hidden="true"><use id="preview-glyph" href="#icon-image"/></svg>
+              <span id="preview-hint">选择照片进行预览</span>
+            </div>
+          </div>
+          <div class="preview-detail" id="preview-detail" hidden></div>
+          <div class="preview-actions">
+            <button type="button" id="copy" data-command="copy" class="button primary" disabled><svg aria-hidden="true"><use href="#icon-copy"/></svg>复制图片 <kbd>Ctrl+C</kbd></button>
+            <button type="button" id="open" data-command="open" class="button" disabled><svg aria-hidden="true"><use href="#icon-open"/></svg>在电脑打开</button>
+            <button type="button" id="save" data-command="save" class="button" disabled><svg aria-hidden="true"><use href="#icon-save"/></svg><span id="save-label">保存到电脑</span></button>
+          </div>
+        </aside>
+      </section>
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+    </main>
+  </div>
+  <div id="drop-overlay" class="drop-overlay" hidden>
+    <div class="drop-card">
+      <svg aria-hidden="true"><use href="#icon-upload"/></svg>
+      <strong id="drop-title">松开鼠标，传到手机</strong>
+      <span id="drop-hint">文件将发送到当前目录（相册视图将保存到「下载」）</span>
+    </div>
+  </div>
+  <div class="resize" aria-hidden="true">
+    <i data-resize="10"></i><i data-resize="11"></i><i data-resize="12"></i><i data-resize="15"></i>
+    <i data-resize="13"></i><i data-resize="14"></i><i data-resize="16"></i><i data-resize="17"></i>
+  </div>
+</body>
+</html>
