@@ -4,6 +4,7 @@ using System.IO;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,6 +13,9 @@ using System.Threading;
 public static class PhoneHotspotTransport
 {
     private static readonly byte[] Magic = { 0x50, 0x48, 0x30, 0x31 };
+
+    [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
 
     public static string Ping(string local, string peer, int port, byte[] pin, byte[] secret, bool stop) =>
         Exchange(local, peer, port, pin, secret, stop ? (byte)2 : (byte)1, null).Protocol;

@@ -206,6 +206,82 @@ function Invoke-HotspotClipboardSession($Wireless) {
     }
 }
 
+function Start-AdbClipboardHelper([string[]]$DeviceArgs) {
+    $dexLocal = Join-Path $PSScriptRoot 'helpers/PhoneHubHotspot.dex'
+    $jarLocal = Join-Path (Split-Path -Parent $scrcpyPath) 'scrcpy-server'
+    if (!(Test-Path -LiteralPath $dexLocal -PathType Leaf) -or !(Test-Path -LiteralPath $jarLocal -PathType Leaf)) {
+        return $null
+    }
+    $tag = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+    $remoteDex = "/data/local/tmp/phonehub-clip-$tag.dex"
+    $remoteJar = "/data/local/tmp/phonehub-clip-$tag.jar"
+    $null = & $adbPath -P $phoneAdbServerPort @DeviceArgs push $dexLocal $remoteDex 2>&1
+    if ($LASTEXITCODE) { return $null }
+    $null = & $adbPath -P $phoneAdbServerPort @DeviceArgs push $jarLocal $remoteJar 2>&1
+    if ($LASTEXITCODE) {
+        $null = & $adbPath -P $phoneAdbServerPort @DeviceArgs shell "toybox rm -f '$remoteDex'" 2>&1
+        return $null
+    }
+    $shellCmd = "d='$remoteDex'; j='$remoteJar'; trap 'toybox rm -f `"`$d`" `"`$j`"' 0 1 2 15; chmod 400 `"`$d`" `"`$j`" && CLASSPATH=`"`$d:`$j`" /system/bin/app_process /system/bin PhoneHotspotClipboard --stdin"
+    $psi = [Diagnostics.ProcessStartInfo]::new($adbPath)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardInputEncoding = [Text.Encoding]::ASCII
+    $psi.StandardOutputEncoding = [Text.Encoding]::ASCII
+    foreach ($arg in (@('-P', [string]$phoneAdbServerPort) + @($DeviceArgs) + @('shell', '-T', $shellCmd))) {
+        $psi.ArgumentList.Add($arg)
+    }
+    $proc = [Diagnostics.Process]::Start($psi)
+    try {
+        $readyTask = $proc.StandardOutput.ReadLineAsync()
+        if ($readyTask.Wait(5000) -and $readyTask.Result -and $readyTask.Result.Trim() -ceq 'READY') {
+            return @{ Process = $proc; RemoteDex = $remoteDex; RemoteJar = $remoteJar }
+        }
+    } catch {}
+    try { if (!$proc.HasExited) { $proc.Kill() } } catch {}
+    $proc.Dispose()
+    $null = & $adbPath -P $phoneAdbServerPort @DeviceArgs shell "toybox rm -f '$remoteDex' '$remoteJar'" 2>&1
+    return $null
+}
+
+function Send-AdbClipboardText($Helper, [string]$Text) {
+    if (!$Helper -or !$Helper.Process -or $Helper.Process.HasExited) { return $false }
+    try {
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Text))
+        $Helper.Process.StandardInput.Write("SET:$encoded`n")
+        $Helper.Process.StandardInput.Flush()
+        $replyTask = $Helper.Process.StandardOutput.ReadLineAsync()
+        if ($replyTask.Wait(2500) -and $null -ne $replyTask.Result) {
+            $reply = $replyTask.Result.Trim()
+            return ($reply -ceq 'OK' -or $reply -ceq 'SAME')
+        }
+    } catch {}
+    return $false
+}
+
+function Stop-AdbClipboardHelper($Helper) {
+    if (!$Helper -or !$Helper.Process) { return }
+    try {
+        if (!$Helper.Process.HasExited) {
+            try {
+                $Helper.Process.StandardInput.Write("QUIT`n")
+                $Helper.Process.StandardInput.Flush()
+                $Helper.Process.StandardInput.Close()
+            } catch {}
+            if (!$Helper.Process.WaitForExit(600)) {
+                $Helper.Process.Kill()
+                $Helper.Process.WaitForExit(500) | Out-Null
+            }
+        }
+    } catch {}
+    finally {
+        $Helper.Process.Dispose()
+    }
+}
+
 function Invoke-ClipboardSession($Discovered, $Network, $Wireless) {
     $network = if ($Network) { $Network } else { Read-ClipboardNetworkState }
     $peerAddress = $null
@@ -244,6 +320,7 @@ function Invoke-ClipboardSession($Discovered, $Network, $Wireless) {
     if (!$probe) { $start.ArgumentList.Add('--verbosity=warn') }
 
     $process = $null
+    $clipHelper = $null
     $openedTransport = $false
     $reply = ''
     try {
@@ -284,6 +361,13 @@ function Invoke-ClipboardSession($Discovered, $Network, $Wireless) {
         $nextCheck = [DateTime]::UtcNow
         $nextNetworkCheck = [DateTime]::UtcNow.AddSeconds(3)
         $arrived = $false
+        Import-PhoneHotspotTransport
+        $lastClipSeq = [PhoneHotspotTransport]::GetClipboardSequenceNumber()
+        $lastWinText = $null
+        if (!$probe) {
+            try { $lastWinText = Get-Clipboard -Raw -ErrorAction SilentlyContinue } catch {}
+        }
+        $nextHelperRetry = [DateTime]::MinValue
         while (!$process.HasExited -and !$stopSignal.WaitOne(0)) {
             if ([DateTime]::UtcNow -ge $nextCheck) {
                 $network = Read-ClipboardNetworkState $peerAddress
@@ -292,6 +376,31 @@ function Invoke-ClipboardSession($Discovered, $Network, $Wireless) {
                     $nextNetworkCheck = [DateTime]::UtcNow.AddSeconds(3)
                 }
                 $nextCheck = [DateTime]::UtcNow.AddMilliseconds(750)
+            }
+            if (!$probe) {
+                $seq = [PhoneHotspotTransport]::GetClipboardSequenceNumber()
+                if ($seq -ne $lastClipSeq) {
+                    $lastClipSeq = $seq
+                    $winText = $null
+                    try { $winText = Get-Clipboard -Raw -ErrorAction SilentlyContinue }
+                    catch [System.Runtime.InteropServices.ExternalException] { $lastClipSeq = 0 }
+                    if ($winText -and $winText.Length -le 65536 -and $winText -cne $lastWinText) {
+                        $utf8Len = [Text.Encoding]::UTF8.GetByteCount($winText)
+                        if ($utf8Len -le 262144) {
+                            $lastWinText = $winText
+                            if ((!$clipHelper -or $clipHelper.Process.HasExited) -and [DateTime]::UtcNow -ge $nextHelperRetry) {
+                                if ($clipHelper) { Stop-AdbClipboardHelper $clipHelper; $clipHelper = $null }
+                                $clipHelper = Start-AdbClipboardHelper $deviceArgs
+                                if (!$clipHelper) { $nextHelperRetry = [DateTime]::UtcNow.AddSeconds(5) }
+                            }
+                            if ($clipHelper -and !(Send-AdbClipboardText $clipHelper $winText)) {
+                                Stop-AdbClipboardHelper $clipHelper
+                                $clipHelper = $null
+                                $nextHelperRetry = [DateTime]::UtcNow.AddSeconds(2)
+                            }
+                        }
+                    }
+                }
             }
             if ($probe -and !$arrived) {
                 try {
@@ -310,6 +419,7 @@ function Invoke-ClipboardSession($Discovered, $Network, $Wireless) {
         }
     } finally {
         Clear-PhoneSyncSessionState
+        if ($clipHelper) { Stop-AdbClipboardHelper $clipHelper }
         if ($process) {
             if (!$process.HasExited) {
                 $process.Kill()
