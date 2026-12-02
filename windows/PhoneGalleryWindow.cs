@@ -80,7 +80,23 @@ namespace NorthCedar.PhoneHub
         [DllImport("user32.dll")]
         private static extern bool ShowWindow(IntPtr window, int command);
         [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        private static extern bool BringWindowToTop(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetActiveWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetCurrentProcess();
         [DllImport("kernel32.dll")]
@@ -93,14 +109,41 @@ namespace NorthCedar.PhoneHub
         {
             if (IsDisposed) return;
             if (!Visible) Show();
-            if (WindowState == FormWindowState.Minimized)
+            if (WindowState == FormWindowState.Minimized || (IsHandleCreated && IsIconic(Handle)))
                 WindowState = FormWindowState.Normal;
             if (IsHandleCreated)
             {
+                const uint flags = 0x0001 | 0x0002 | 0x0040; // SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
                 ShowWindow(Handle, 9);
-                SetForegroundWindow(Handle);
+                SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, flags); // HWND_TOPMOST
+                SetWindowPos(Handle, new IntPtr(-2), 0, 0, 0, 0, flags); // HWND_NOTOPMOST
+                BringToFront();
+                Activate();
+                if (!SetForegroundWindow(Handle) || GetForegroundWindow() != Handle)
+                {
+                    IntPtr foreground = GetForegroundWindow();
+                    uint currentThread = GetCurrentThreadId();
+                    uint foreThread = foreground != IntPtr.Zero ? GetWindowThreadProcessId(foreground, out _) : 0;
+                    bool attached = foreThread != 0 && foreThread != currentThread && AttachThreadInput(currentThread, foreThread, true);
+                    try
+                    {
+                        SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, flags);
+                        SetWindowPos(Handle, new IntPtr(-2), 0, 0, 0, 0, flags);
+                        BringWindowToTop(Handle);
+                        SetForegroundWindow(Handle);
+                        SetActiveWindow(Handle);
+                    }
+                    finally
+                    {
+                        if (attached) AttachThreadInput(currentThread, foreThread, false);
+                    }
+                }
             }
-            Activate();
+            else
+            {
+                BringToFront();
+                Activate();
+            }
         }
 
         public static void TrimWorkingSet()

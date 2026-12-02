@@ -120,14 +120,34 @@ public static class PhoneHubIdentity
 
 public static class PhoneHubActivation
 {
+    private static readonly IntPtr HwndTopMost = new IntPtr(-1);
+    private static readonly IntPtr HwndNoTopMost = new IntPtr(-2);
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpShowWindow = 0x0040;
+
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint processId);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+
+    public static void AllowForeground(int processId)
+    {
+        if (processId > 0) AllowSetForegroundWindow((uint)processId);
+    }
+
+    public static void AllowAnyForeground()
+    {
+        AllowSetForegroundWindow(0xFFFFFFFFu);
+    }
 
     public static void BringForward(IntPtr window)
     {
         if (window == IntPtr.Zero) return;
         if (IsIconic(window)) ShowWindowAsync(window, 9);
+        SetWindowPos(window, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
+        SetWindowPos(window, HwndNoTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
         SetForegroundWindow(window);
     }
 }

@@ -59,6 +59,7 @@ function Start-WirelessClipboard {
 
 function Open-PhoneFiles {
     if ($script:filesWindow -and !$script:filesWindow.HasExited) {
+        [PhoneHubActivation]::AllowForeground($script:filesWindow.Id)
         $null = $showFilesSignal.Set()
         $script:filesWindow.Refresh()
         if ($script:filesWindow.MainWindowHandle -ne [IntPtr]::Zero) {
@@ -67,6 +68,7 @@ function Open-PhoneFiles {
         return
     }
     if ($script:filesWindow) { $script:filesWindow.Dispose() }
+    [PhoneHubActivation]::AllowAnyForeground()
     $start = [Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath)
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -75,6 +77,9 @@ function Open-PhoneFiles {
         $start.ArgumentList.Add($argument)
     }
     $script:filesWindow = [Diagnostics.Process]::Start($start)
+    if ($script:filesWindow) {
+        [PhoneHubActivation]::AllowForeground($script:filesWindow.Id)
+    }
 }
 
 $icon = [Windows.Forms.NotifyIcon]::new()

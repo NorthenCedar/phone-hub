@@ -13,11 +13,12 @@ public sealed class PhoneNotification
     public string Body { get; }
     public string VerificationCode { get; }
     public long TimestampMs { get; }
+    public long CreationMs { get; }
     public bool IsSms { get; }
     public bool CanCopyContent { get; }
 
     public PhoneNotification(string key, string packageName, string appName, string title, string body,
-        string verificationCode, long timestampMs, bool isSms, bool canCopyContent = false)
+        string verificationCode, long timestampMs, bool isSms, bool canCopyContent = false, long creationMs = 0)
     {
         Key = key ?? "";
         PackageName = packageName ?? "";
@@ -26,6 +27,7 @@ public sealed class PhoneNotification
         Body = body ?? "";
         VerificationCode = string.IsNullOrEmpty(verificationCode) ? null : verificationCode;
         TimestampMs = timestampMs;
+        CreationMs = creationMs > 0 ? creationMs : timestampMs;
         IsSms = isSms;
         CanCopyContent = canCopyContent;
     }
@@ -301,9 +303,11 @@ public static class PhoneNotificationParser
             title = appName;
 
         string code = ExtractVerificationCode(title, body, actions, isSms);
-        long timestamp = Math.Max(Math.Max(updateMs, interruptionMs), Math.Max(creationMs, rankingMs));
+        // Ignore mInterruptionTimeMs and mRankingTimeMs: Android/ColorOS updates them when pulling down the notification shade.
+        long stableCreation = creationMs > 0 ? creationMs : updateMs;
+        long timestamp = Math.Max(creationMs, updateMs);
         return new PhoneNotification(key, pkg, appName, title.Trim(), (body ?? "").Trim(), code, timestamp, isSms,
-            ChatCopyPackages.Contains(pkg));
+            ChatCopyPackages.Contains(pkg), stableCreation);
     }
 
     private static bool HasFlag(string flags, string token) =>
@@ -487,7 +491,10 @@ public static class PhoneNotificationParser
 
 public sealed class PhoneNotificationTracker
 {
-    private readonly Dictionary<string, (long TimestampMs, string Title, string Body)> seen = new(StringComparer.Ordinal);
+    private const int MaxFingerprintHistory = 512;
+    private readonly Dictionary<string, (long CreationMs, string Title, string Body, int MissingPolls)> seen = new(StringComparer.Ordinal);
+    private readonly HashSet<string> notifiedFingerprints = new(StringComparer.Ordinal);
+    private readonly Queue<string> fingerprintOrder = new();
     private readonly Dictionary<string, DateTime> recentContent = new(StringComparer.Ordinal);
     private bool initialized;
 
@@ -496,6 +503,30 @@ public sealed class PhoneNotificationTracker
         seen.Clear();
         recentContent.Clear();
         initialized = false;
+    }
+
+    private void RememberFingerprint(string fp)
+    {
+        if (string.IsNullOrEmpty(fp) || !notifiedFingerprints.Add(fp))
+            return;
+        fingerprintOrder.Enqueue(fp);
+        while (fingerprintOrder.Count > MaxFingerprintHistory)
+            notifiedFingerprints.Remove(fingerprintOrder.Dequeue());
+    }
+
+    private static string KeyFingerprint(PhoneNotification item) =>
+        "K\u001F" + item.Key + "\u001F" + item.CreationMs + "\u001F" + item.Title + "\u001F" + item.Body;
+
+    private static string ContentFingerprint(PhoneNotification item) =>
+        item.CreationMs > 0
+            ? "C\u001F" + item.PackageName + "\u001F" + item.CreationMs + "\u001F" + item.Title + "\u001F" + item.Body
+            : null;
+
+    private void RecordSeen(PhoneNotification item)
+    {
+        seen[item.Key] = (item.CreationMs, item.Title, item.Body, 0);
+        RememberFingerprint(KeyFingerprint(item));
+        RememberFingerprint(ContentFingerprint(item));
     }
 
     public List<PhoneNotification> Update(IEnumerable<PhoneNotification> current)
@@ -511,7 +542,7 @@ public sealed class PhoneNotificationTracker
                 foreach (var item in current)
                 {
                     if (item == null || string.IsNullOrEmpty(item.Key)) continue;
-                    seen[item.Key] = (item.TimestampMs, item.Title, item.Body);
+                    RecordSeen(item);
                 }
             }
             initialized = true;
@@ -524,12 +555,20 @@ public sealed class PhoneNotificationTracker
             {
                 if (item == null || string.IsNullOrEmpty(item.Key)) continue;
                 activeKeys.Add(item.Key);
-                bool changed = !seen.TryGetValue(item.Key, out var prev) ||
-                    (item.TimestampMs > 0 && item.TimestampMs != prev.TimestampMs) ||
-                    prev.Title != item.Title || prev.Body != item.Body;
 
-                seen[item.Key] = (item.TimestampMs, item.Title, item.Body);
-                if (!changed) continue;
+                bool hasPrev = seen.TryGetValue(item.Key, out var prev);
+                bool contentChanged = !hasPrev || prev.Title != item.Title || prev.Body != item.Body;
+                bool recreated = hasPrev && item.CreationMs > 0 && prev.CreationMs > 0 && item.CreationMs > prev.CreationMs;
+
+                string keyFp = KeyFingerprint(item);
+                string contentFp = ContentFingerprint(item);
+                bool alreadyNotified = notifiedFingerprints.Contains(keyFp) ||
+                    (contentFp != null && notifiedFingerprints.Contains(contentFp));
+
+                RecordSeen(item);
+
+                if ((!contentChanged && !recreated) || alreadyNotified)
+                    continue;
 
                 string contentKey = item.PackageName + "\u001F" + item.Title + "\u001F" + item.Body;
                 if (recentContent.TryGetValue(contentKey, out DateTime lastAt) && (now - lastAt).TotalSeconds < 5.0)
@@ -539,10 +578,19 @@ public sealed class PhoneNotificationTracker
             }
         }
 
-        var removed = new List<string>();
-        foreach (string key in seen.Keys)
-            if (!activeKeys.Contains(key)) removed.Add(key);
-        foreach (string key in removed)
+        // Grace period before pruning missing keys so a single transient poll hiccup or shade toggle never wipes state.
+        var toUpdate = new List<(string Key, long CreationMs, string Title, string Body, int Missing)>();
+        var toRemove = new List<string>();
+        foreach (var kv in seen)
+        {
+            if (activeKeys.Contains(kv.Key)) continue;
+            int missing = kv.Value.MissingPolls + 1;
+            if (missing >= 5) toRemove.Add(kv.Key);
+            else toUpdate.Add((kv.Key, kv.Value.CreationMs, kv.Value.Title, kv.Value.Body, missing));
+        }
+        foreach (var entry in toUpdate)
+            seen[entry.Key] = (entry.CreationMs, entry.Title, entry.Body, entry.Missing);
+        foreach (string key in toRemove)
             seen.Remove(key);
 
         if (recentContent.Count > 64)

@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
@@ -13,6 +14,9 @@ using System.Windows.Forms;
 internal static class PhoneHubLauncher
 {
     private static readonly Regex SerialPattern = new Regex(@"\A[A-Za-z0-9]{1,64}\z", RegexOptions.CultureInvariant);
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(uint dwProcessId);
 
     [STAThread]
     private static int Main(string[] args)
@@ -26,7 +30,11 @@ internal static class PhoneHubLauncher
                 EventWaitHandle openRequest;
                 if (EventWaitHandle.TryOpenExisting("Local\\LanLink.PhoneHub.Open", out openRequest))
                 {
-                    try { openRequest.Set(); }
+                    try
+                    {
+                        AllowSetForegroundWindow(0xFFFFFFFFu);
+                        openRequest.Set();
+                    }
                     finally { openRequest.Dispose(); }
                     return 0;
                 }

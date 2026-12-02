@@ -80,6 +80,7 @@ namespace NorthCedar.PhoneHub
     {
         internal GalleryRow[] Rows = Array.Empty<GalleryRow>();
         internal bool Dirty = true;
+        internal bool SoftUpdate;
         internal int Generation;
         internal readonly HashSet<int> Pending = new HashSet<int>();
         private readonly Dictionary<(string, long), string> thumbnails = new Dictionary<(string, long), string>();
@@ -104,13 +105,14 @@ namespace NorthCedar.PhoneHub
         public event EventHandler SelectedIndexChanged;
         public event EventHandler ItemActivated;
 
-        public void SetRows(GalleryRow[] rows)
+        public void SetRows(GalleryRow[] rows, bool preserveView = false)
         {
             Rows = rows;
             FirstVisibleIndex = LastVisibleIndex = -1;
             VisibleIndices = Array.Empty<int>();
             Generation++;
             Dirty = true;
+            SoftUpdate = preserveView;
             Pending.Clear();
             SelectedIndex = -1;
         }
@@ -414,13 +416,15 @@ namespace NorthCedar.PhoneHub
             if (Entries.Dirty)
             {
                 Entries.Dirty = false;
+                bool soft = Entries.SoftUpdate;
+                Entries.SoftUpdate = false;
                 var rows = new string[Entries.Rows.Length][];
                 for (int index = 0; index < rows.Length; index++)
                 {
                     GalleryRow row = Entries.Rows[index];
                     rows[index] = new[] { row.Name, row.Detail, row.Directory ? "folder" : row.Photo ? "image" : "file" };
                 }
-                Send(new { type = "rows", generation = Entries.Generation, rows });
+                Send(new { type = "rows", generation = Entries.Generation, rows, soft });
             }
             if (Entries.Pending.Count != 0)
             {

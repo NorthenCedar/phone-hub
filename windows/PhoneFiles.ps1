@@ -75,12 +75,17 @@ $script:fillingAlbums = $false
 $script:viewGeneration = 0
 $script:nextAlbumRetry = $null
 $script:shownImage = $null
+$script:syncJob = $null
+$script:lastSyncAt = [DateTime]::MinValue
+$script:nextAutoRefresh = [DateTime]::UtcNow.AddSeconds(4)
 $runspace = [runspacefactory]::CreateRunspace()
 $runspace.Open()
 $thumbnailSpace = [runspacefactory]::CreateRunspace()
 $thumbnailSpace.Open()
 $previewSpace = [runspacefactory]::CreateRunspace()
 $previewSpace.Open()
+$syncSpace = [runspacefactory]::CreateRunspace()
+$syncSpace.Open()
 $openPhotoExtension = '^\.(jpe?g|jfif|jpe|png|bmp|gif|tiff?|heic|heif|webp|avif|dng|raw|jxl|ico)$'
 $openFileExtension = '^\.(mp3|m4a|aac|wav|flac|ogg|opus|mp4|m4v|mov|mkv|avi|wmv|webm|pdf|docx?|xlsx?|pptx?|wps|et|dps|odt|ods|odp|rtf|txt|md|csv|tsv)$'
 
@@ -229,39 +234,82 @@ function Queue-SelectedPhotoPreview {
     }
 }
 
-function Set-FileRows([Collections.IList]$Rows) {
+function Get-AlbumListSignature($Albums) {
+    if (!$Albums -or !$Albums.Count) { return '' }
+    $sb = [Text.StringBuilder]::new(1024)
+    $null = $sb.Append($Albums.Count).Append('|')
+    foreach ($a in $Albums) {
+        $null = $sb.Append($a.Key).Append(':').Append($a.Photos.Count).Append(';')
+    }
+    $null = $sb.Append('#')
+    foreach ($p in $Albums[0].Photos) {
+        $null = $sb.Append($p.Path).Append('|').Append($p.DateMs).Append("`n")
+    }
+    $sb.ToString()
+}
+
+function Get-EntryListSignature($Entries) {
+    if (!$Entries -or !$Entries.Count) { return '' }
+    $sb = [Text.StringBuilder]::new(512)
+    $null = $sb.Append($Entries.Count).Append('|')
+    foreach ($e in $Entries) {
+        $null = $sb.Append($e.Path).Append('|').Append($e.DateMs).Append('|').Append($e.Directory).Append("`n")
+    }
+    $sb.ToString()
+}
+
+function Cancel-AutoRefresh {
+    if ($script:syncJob) { $script:syncJob.Cancel.Cancel() }
+}
+
+function Set-FileRows([Collections.IList]$Rows, [switch]$Soft) {
+    $prevSelectedPath = if ($Soft) { (Get-SelectedEntry)?.Path } else { $null }
     if ($script:thumbnailJob) { $script:thumbnailJob.Cancel.Cancel() }
-    Cancel-PhotoPreview
+    if (!$Soft) {
+        Cancel-PhotoPreview
+        Show-Photo $null $null
+    }
     $script:viewGeneration++
-    Show-Photo $null $null
     $script:visibleEntries = $Rows
     $script:attemptedThumbs.Clear()
     $script:fallbackThumbs.Clear()
     $displayRows = [NorthCedar.PhoneHub.GalleryRow[]]::new($Rows.Count)
+    $restoredIndex = -1
     for ($i = 0; $i -lt $Rows.Count; $i++) {
         $entry = $Rows[$i]
         $displayRows[$i] = [NorthCedar.PhoneHub.GalleryRow]::new($entry.Name, $entry.Path, $entry.DateMs, $entry.Directory, $entry.Photo)
+        if ($prevSelectedPath -and $restoredIndex -lt 0 -and $entry.Path -ceq $prevSelectedPath) {
+            $restoredIndex = $i
+        }
     }
-    $files.SetRows($displayRows)
+    if ($web) { $files.SetRows($displayRows, $Soft.IsPresent) } else { $files.SetRows($displayRows) }
+    if ($Soft) {
+        if ($restoredIndex -ge 0) {
+            $files.SelectedIndex = $restoredIndex
+        } else {
+            Cancel-PhotoPreview
+            Show-Photo $null $null
+        }
+    }
     $script:lastPhotoTop = -1
     $script:photoScrollDirection = 1
 }
 
-function Show-SelectedAlbum {
+function Show-SelectedAlbum([switch]$Soft) {
     $index = $albumSelector.SelectedIndex
     if ($index -lt 0 -or $index -ge $script:albumIndex.Count) { return }
     $script:photoView = $true
     $files.DetailHeader = '照片时间'
     $album = $script:albumIndex[$index]
     $pathLabel.Text = if ($index -eq 0) { '所有照片' } else { $album.Label }
-    Set-FileRows $album.Photos
+    Set-FileRows $album.Photos -Soft:$Soft
     $message.Text = if ($album.Photos.Count) { "$($album.Photos.Count) 张照片" } else { '没有可显示的共享照片' }
     Update-Actions
 }
 
-function Set-AlbumChoices($Albums) {
+function Set-AlbumChoices($Albums, [switch]$Soft) {
     $oldKey = ''
-    if ($script:photoView -and $albumSelector.SelectedIndex -ge 0) {
+    if ($script:photoView -and $albumSelector.SelectedIndex -ge 0 -and $albumSelector.SelectedIndex -lt $script:albumIndex.Count) {
         $oldKey = $script:albumIndex[$albumSelector.SelectedIndex].Key
     }
     $script:albumIndex = $Albums
@@ -277,7 +325,7 @@ function Set-AlbumChoices($Albums) {
     } finally {
         $script:fillingAlbums = $false
     }
-    Show-SelectedAlbum
+    Show-SelectedAlbum -Soft:$Soft
 }
 
 function Copy-Preview {
@@ -318,19 +366,20 @@ Read-PhoneFileOperation $RequestedAction $RemotePath $Serial $LocalPath $Token $
     @{ Worker = $worker; Ticket = $worker.BeginInvoke(); Cancel = $token; Action = $Action; Path = $Path; Progress = $progress }
 }
 
-function Show-PhoneFolder([string]$Path, $Entries) {
+function Show-PhoneFolder([string]$Path, $Entries, [switch]$Soft) {
     $script:photoView = $false
     $files.DetailHeader = '时间 / 类型'
     $albumSelector.ClearSelected()
     $script:folder = $Path
     $relative = $Path.Substring($root.Length)
     $pathLabel.Text = "手机共享存储$($relative.Replace('/', '  /  '))"
-    Set-FileRows $Entries
+    Set-FileRows $Entries -Soft:$Soft
     $message.Text = "$($Entries.Count) 个项目"
 }
 
 function Start-FileOperation([string]$Action, [string]$Path, [string]$Destination, [switch]$Fresh) {
     if ($script:job) { return }
+    Cancel-AutoRefresh
     $script:nextAlbumRetry = $null
     Cancel-PhotoPreview
     if ($script:thumbnailJob) { $script:thumbnailJob.Cancel.Cancel() }
@@ -338,7 +387,7 @@ function Start-FileOperation([string]$Action, [string]$Path, [string]$Destinatio
     if ($Action -eq 'List' -and !$Fresh) {
         $now = [DateTime]::UtcNow
         $cached = $script:recentFolders[$Path]
-        if ($cached -and ($now - $cached.ReadAt).TotalSeconds -lt 20) {
+        if ($cached -and ($now - $cached.ReadAt).TotalSeconds -lt 3) {
             Show-PhoneFolder $Path $cached.Entries
             Update-Actions
             return
@@ -374,6 +423,8 @@ function Step-BatchQueue {
             $script:recentFolders.Clear()
             if (!$script:photoView -and $script:folder -ceq $batch.RemoteDir -and $batch.Succeeded -gt 0) {
                 Start-FileOperation 'List' $script:folder -Fresh
+            } elseif ($batch.Succeeded -gt 0) {
+                $script:nextAutoRefresh = [DateTime]::UtcNow.AddMilliseconds(900)
             }
             $message.Text = $summary
         }
@@ -398,11 +449,15 @@ function Complete-FileOperation {
         if ($done.Action -eq 'Albums') {
             $script:directoryPhotoDates = $result.PhotoDates
             $script:photoDatesAt = [DateTime]::UtcNow
+            $script:lastSyncAt = [DateTime]::UtcNow
+            $script:nextAutoRefresh = [DateTime]::UtcNow.AddMilliseconds(4000)
             Set-AlbumChoices $result.Albums
         } elseif ($done.Action -eq 'List') {
             if ($script:recentFolders.Contains($done.Path)) { $script:recentFolders.Remove($done.Path) }
             if ($script:recentFolders.Count -ge 8) { $script:recentFolders.RemoveAt(0) }
             $script:recentFolders.Add($done.Path, @{ Entries = $result.Entries; ReadAt = [DateTime]::UtcNow })
+            $script:lastSyncAt = [DateTime]::UtcNow
+            $script:nextAutoRefresh = [DateTime]::UtcNow.AddMilliseconds(4000)
             Show-PhoneFolder $done.Path $result.Entries
         } elseif ($done.Action -eq 'Save') {
             if ($script:batch -and $script:batch.Action -eq 'Save') {
@@ -810,6 +865,56 @@ $form.Add_MoveLoopChanged({
     if ($moving) { $timer.Stop() }
     else { $timer.Start() }
 })
+function Update-AutoRefresh {
+    $done = $script:syncJob
+    if ($done) {
+        if (!$done.Ticket.IsCompleted) { return }
+        $script:syncJob = $null
+        $cancelled = $done.Cancel.IsCancellationRequested
+        try {
+            $result = $done.Worker.EndInvoke($done.Ticket)[0]
+            if (!$cancelled -and !$script:job -and !$script:batch -and $form.Visible) {
+                if ($done.Action -eq 'Albums' -and $script:photoView) {
+                    $oldSig = Get-AlbumListSignature $script:albumIndex
+                    $newSig = Get-AlbumListSignature $result.Albums
+                    $script:directoryPhotoDates = $result.PhotoDates
+                    $script:photoDatesAt = [DateTime]::UtcNow
+                    if ($oldSig -cne $newSig) {
+                        $script:recentFolders.Clear()
+                        Set-AlbumChoices $result.Albums -Soft
+                    }
+                } elseif ($done.Action -eq 'List' -and !$script:photoView -and $script:folder -ceq $done.Path) {
+                    if ($script:recentFolders.Contains($done.Path)) { $script:recentFolders.Remove($done.Path) }
+                    if ($script:recentFolders.Count -ge 8) { $script:recentFolders.RemoveAt(0) }
+                    $script:recentFolders.Add($done.Path, @{ Entries = $result.Entries; ReadAt = [DateTime]::UtcNow })
+                    $oldSig = Get-EntryListSignature $script:visibleEntries
+                    $newSig = Get-EntryListSignature $result.Entries
+                    if ($oldSig -cne $newSig) {
+                        Show-PhoneFolder $done.Path $result.Entries -Soft
+                        Update-Actions
+                    }
+                }
+            }
+        } catch {
+            # Silent background sync ignores transient disconnects and retries on the next cycle.
+        } finally {
+            $done.Worker.Dispose()
+            $done.Cancel.Dispose()
+            $script:lastSyncAt = [DateTime]::UtcNow
+            $script:nextAutoRefresh = [DateTime]::UtcNow.AddMilliseconds(4000)
+        }
+        return
+    }
+    if ($script:job -or $script:batch -or $script:saveDialogOpen -or !$form.Visible -or
+        $form.WindowState -eq [Windows.Forms.FormWindowState]::Minimized -or
+        [DateTime]::UtcNow -lt $script:nextAutoRefresh) { return }
+    if ($script:photoView) {
+        $script:syncJob = New-FileJob 'Albums' '' '' $syncSpace
+    } elseif ($script:folder) {
+        $script:syncJob = New-FileJob 'List' $script:folder '' $syncSpace
+    }
+}
+
 $timer.Add_Tick({
     if ($form.IsMovingOrSizing) { return }
     if ($web) {
@@ -827,6 +932,7 @@ $timer.Add_Tick({
         if (!$web.Ready) { return }
     }
     Complete-FileOperation
+    Update-AutoRefresh
     Update-PhotoPreview
     if (!$script:job -and $script:nextAlbumRetry -and [DateTime]::UtcNow -ge $script:nextAlbumRetry) {
         Start-FileOperation 'Albums'
@@ -834,12 +940,21 @@ $timer.Add_Tick({
     Update-Thumbnails
     if ($web) { $web.Flush() }
 })
+$form.Add_Activated({
+    if ($form.Visible -and (!$web -or $web.Ready) -and ([DateTime]::UtcNow - $script:lastSyncAt).TotalSeconds -ge 2) {
+        $script:nextAutoRefresh = [DateTime]::UtcNow
+    }
+})
 $form.Add_Shown({
     if ($script:showSignal -or $script:trayStopSignal) {
         $form.WatchSignals($script:showSignal, $script:trayStopSignal, [Action]{
             $timer.Start()
-            if ($script:photoView -and !$script:albumIndex.Count -and !$script:job -and (!$web -or $web.Ready)) {
-                Start-FileOperation 'Albums'
+            if (!$script:job -and (!$web -or $web.Ready)) {
+                if ($script:photoView -and !$script:albumIndex.Count) {
+                    Start-FileOperation 'Albums'
+                } else {
+                    $script:nextAutoRefresh = [DateTime]::UtcNow
+                }
             }
         }, [Action]{
             $script:allowExit = $true
@@ -859,6 +974,7 @@ $form.Add_FormClosing({
     if ($TrayLifetime -and !$script:allowExit -and $eventArgs.CloseReason -eq [Windows.Forms.CloseReason]::UserClosing) {
         $eventArgs.Cancel = $true
         $timer.Stop()
+        Cancel-AutoRefresh
         Cancel-PhotoPreview
         if ($script:thumbnailJob) { $script:thumbnailJob.Cancel.Cancel() }
         $form.Hide()
@@ -878,7 +994,7 @@ try {
     [Windows.Forms.Application]::Run($form)
 } finally {
     $timer.Dispose()
-    foreach ($unfinished in @($script:job, $script:thumbnailJob, $script:previewJob)) {
+    foreach ($unfinished in @($script:job, $script:syncJob, $script:thumbnailJob, $script:previewJob)) {
         if (!$unfinished) { continue }
         $unfinished.Cancel.Cancel()
         try {
@@ -906,6 +1022,7 @@ try {
     }
     $windowIcon.Dispose()
     $runspace.Dispose()
+    $syncSpace.Dispose()
     $thumbnailSpace.Dispose()
     $previewSpace.Dispose()
     if ($script:showSignal) { $script:showSignal.Dispose() }

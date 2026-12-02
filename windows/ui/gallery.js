@@ -337,23 +337,33 @@ function setViewMode(mode) {
 }
 
 function receiveRows(message) {
+    const soft = Boolean(message.soft);
+    const prevScrollTop = soft ? scroll.scrollTop : 0;
     rows = message.rows;
     generation = message.generation;
     selected = -1;
     anchorPos = -1;
     selectedSet.clear();
-    searchQuery = "";
-    filteredIndices = null;
-    searchInput.value = "";
-    searchClear.hidden = true;
+    if (soft && searchQuery) {
+        const list = [];
+        for (let i = 0; i < rows.length; i++) {
+            if (rows[i][0].toLowerCase().includes(searchQuery)) list.push(i);
+        }
+        filteredIndices = list;
+    } else {
+        searchQuery = "";
+        filteredIndices = null;
+        searchInput.value = "";
+        searchClear.hidden = true;
+    }
     renderedStart = renderedEnd = -1;
     rangeSent = "";
     thumbnails.clear();
-    scroll.scrollTop = 0;
     rowsElement.replaceChildren();
     gallery.removeAttribute("aria-activedescendant");
     syncSpaceHeight();
-    emptyPreview();
+    scroll.scrollTop = soft ? Math.min(prevScrollTop, Math.max(0, scroll.scrollHeight - scroll.clientHeight)) : 0;
+    if (!soft) emptyPreview();
     updateSaveButton();
     updateStatusText();
     queueRender();
