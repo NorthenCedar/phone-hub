@@ -114,7 +114,9 @@ try {
     $screenshot = [PhoneScreenshot]::new($icon)
     $capture = $menu.Items.Add('截图')
     $capture.Add_Click({ $screenshot.CaptureFromMenu() })
-    $capture.ToolTipText = if ($screenshot.HotKeyError) { $screenshot.HotKeyError } else { 'QQ 退出后可用 Ctrl+Alt+A' }
+    $menu.Add_Opening({
+        $capture.ToolTipText = if ($screenshot.HotKeyError) { $screenshot.HotKeyError } else { 'QQ 退出后可用 Ctrl+Alt+A' }
+    })
 } catch { Write-Warning "截图功能启动失败：$($_.Exception.Message)" }
 $notificationHost = $null
 $notificationTracker = $null

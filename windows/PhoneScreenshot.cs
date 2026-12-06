@@ -10,30 +10,45 @@ using System.Windows.Forms;
 
 public sealed class PhoneScreenshot : IDisposable
 {
-    private const int KeyboardLowLevel = 13;
-    private const int KeyUpFlag = 0x80;
+    private const int HotKeyId = 1;
+    private const int WmHotKey = 0x0312;
+    private const uint ModAlt = 0x0001;
+    private const uint ModControl = 0x0002;
+    private const uint ModNoRepeat = 0x4000;
+
     private readonly NotifyIcon icon;
-    private readonly Control dispatcher = new Control();
-    private readonly HookProc keyboardCallback;
+    private readonly HotKeyWindow dispatcher;
+    private readonly Timer hotKeyTimer;
     private readonly int sessionId;
-    private IntPtr hook;
-    private bool handledA;
-    private bool handledEscape;
+    private bool hotKeyRegistered;
     private bool pending;
-    private volatile CaptureOverlay overlay;
+    private CaptureOverlay overlay;
+
+    private sealed class HotKeyWindow(Action onHotKey) : Control
+    {
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == WmHotKey && message.WParam == (IntPtr)HotKeyId)
+                onHotKey();
+            else
+                base.WndProc(ref message);
+        }
+    }
 
     public PhoneScreenshot(NotifyIcon icon)
     {
         this.icon = icon;
         using (var process = Process.GetCurrentProcess())
             sessionId = process.SessionId;
+        dispatcher = new HotKeyWindow(() => QueueCapture(fromShortcut: true));
         _ = dispatcher.Handle;
-        keyboardCallback = OnKeyboard;
-        hook = SetWindowsHookEx(KeyboardLowLevel, keyboardCallback, GetModuleHandle(null), 0);
-        HotKeyError = hook == IntPtr.Zero ? $"无法启用截图快捷键（Windows 错误 {Marshal.GetLastWin32Error()}）" : null;
+        hotKeyTimer = new Timer { Interval = 250 };
+        hotKeyTimer.Tick += (_, _) => UpdateHotKey();
+        UpdateHotKey();
+        hotKeyTimer.Start();
     }
 
-    public string HotKeyError { get; }
+    public string HotKeyError { get; private set; }
 
     private bool IsQqRunning()
     {
@@ -56,46 +71,28 @@ public sealed class PhoneScreenshot : IDisposable
         catch (Exception) { return true; }
     }
 
-    private static bool IsDown(Keys key) => (GetAsyncKeyState((int)key) & 0x8000) != 0;
-
-    private IntPtr OnKeyboard(int code, IntPtr message, IntPtr data)
+    private void UpdateHotKey()
     {
-        if (code == 0)
+        if (IsQqRunning())
         {
-            int key = Marshal.ReadInt32(data);
-            bool released = (Marshal.ReadInt32(data, 8) & KeyUpFlag) != 0;
-            if (key == (int)Keys.Escape)
-            {
-                if (handledEscape)
-                {
-                    handledEscape = !released;
-                    return (IntPtr)1;
-                }
-                var active = overlay;
-                if (!released && active != null && !active.HasModalDialog)
-                {
-                    handledEscape = true;
-                    dispatcher.BeginInvoke((Action)(() => overlay?.HandleEscape()));
-                    return (IntPtr)1;
-                }
-            }
-            else if (key == (int)Keys.A)
-            {
-                if (handledA)
-                {
-                    handledA = !released;
-                    return (IntPtr)1;
-                }
-                if (!released && IsDown(Keys.ControlKey) && IsDown(Keys.Menu) && !IsDown(Keys.ShiftKey)
-                    && !IsDown(Keys.LWin) && !IsDown(Keys.RWin) && !IsQqRunning())
-                {
-                    QueueCapture(fromShortcut: true);
-                    handledA = true;
-                    return (IntPtr)1;
-                }
-            }
+            ReleaseHotKey();
+            HotKeyError = null;
+            return;
         }
-        return CallNextHookEx(IntPtr.Zero, code, message, data);
+
+        if (!hotKeyRegistered)
+        {
+            hotKeyRegistered = RegisterHotKey(dispatcher.Handle, HotKeyId, ModControl | ModAlt | ModNoRepeat, (uint)Keys.A);
+            HotKeyError = hotKeyRegistered ? null : $"无法启用截图快捷键（Windows 错误 {Marshal.GetLastWin32Error()}）";
+        }
+    }
+
+    private void ReleaseHotKey()
+    {
+        if (!hotKeyRegistered)
+            return;
+        UnregisterHotKey(dispatcher.Handle, HotKeyId);
+        hotKeyRegistered = false;
     }
 
     public void CaptureFromMenu() => QueueCapture(fromShortcut: false);
@@ -232,26 +229,20 @@ public sealed class PhoneScreenshot : IDisposable
 
     public void Dispose()
     {
-        if (hook != IntPtr.Zero)
-        {
-            UnhookWindowsHookEx(hook);
-            hook = IntPtr.Zero;
-        }
+        hotKeyTimer.Dispose();
+        ReleaseHotKey();
         overlay?.Close();
         dispatcher.Dispose();
     }
 
-    private delegate IntPtr HookProc(int code, IntPtr message, IntPtr data);
     private delegate bool EnumProc(IntPtr window, IntPtr data);
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
 
-    [DllImport("user32.dll", SetLastError = true, EntryPoint = "SetWindowsHookExW")]
-    private static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr module, uint thread);
-    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hook);
-    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
-    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string name);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
+    [DllImport("user32.dll")]
+    private static extern bool UnregisterHotKey(IntPtr window, int id);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr data);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
