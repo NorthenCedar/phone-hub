@@ -104,6 +104,7 @@ function Find-PhoneWirelessAdbEndpoint($Network, $Wireless) {
     }
 
     $cached = Get-PhoneWirelessEndpoint
+    $cachedIpChecked = $null
     if ($cached -and $cached.Serial -ceq $WirelessDeviceSerial -and
         $cached.Endpoint -match '^(?<ip>\d{1,3}(?:\.\d{1,3}){3}):(?<port>\d{1,5})$') {
         $ip = $Matches['ip']
@@ -116,6 +117,18 @@ function Find-PhoneWirelessAdbEndpoint($Network, $Wireless) {
                 if (Test-PhoneTcpEndpoint $localIp $ip $port 450) {
                     return @{ Endpoint = $cached.Endpoint; PeerAddress = $ip; VerifySerial = $true }
                 }
+                # Same Wi-Fi subnet but ADB port rotated: send a direct unicast mDNS QU query to the phone's IP.
+                $cachedIpChecked = $ip
+                foreach ($uEndpoint in (Find-PhoneMdnsEndpointsUnicast $localIp @($ip) $WirelessDeviceSerial 600)) {
+                    if ($uEndpoint -notmatch '^(?<uip>\d{1,3}(?:\.\d{1,3}){3}):(?<uport>\d{1,5})$') { continue }
+                    $uip = $Matches['uip']; $uport = [int]$Matches['uport']
+                    if ($uport -ge 1 -and $uport -le 65535 -and (!$Wireless -or $uip -notin $gateways)) {
+                        Confirm-PhoneWirelessDebuggingPeer $Wireless $uip
+                        if (Test-PhoneTcpEndpoint $localIp $uip $uport 450) {
+                            return @{ Endpoint = $uEndpoint; PeerAddress = $uip; VerifySerial = $false }
+                        }
+                    }
+                }
             }
         }
     }
@@ -123,7 +136,7 @@ function Find-PhoneWirelessAdbEndpoint($Network, $Wireless) {
     # On Windows with TUN/virtual adapters, adb's own mDNS query may not go out the physical WLAN interface.
     # Query Windows native DnsServiceBrowse pinned directly to the verified physical WLAN interface index.
     $wifiIndices = @($Network.addresses | ForEach-Object { [int]$_.index } | Sort-Object -Unique)
-    foreach ($mdnsEndpoint in (Find-PhoneMdnsEndpoints $wifiIndices $WirelessDeviceSerial 1600)) {
+    foreach ($mdnsEndpoint in (Find-PhoneMdnsEndpoints $wifiIndices $WirelessDeviceSerial 900)) {
         if ($mdnsEndpoint -notmatch '^(?<ip>\d{1,3}(?:\.\d{1,3}){3}):(?<port>\d{1,5})$') { continue }
         $ip = $Matches['ip']
         $port = [int]$Matches['port']
@@ -134,6 +147,32 @@ function Find-PhoneWirelessAdbEndpoint($Network, $Wireless) {
         Confirm-PhoneWirelessDebuggingPeer $Wireless $ip
         if (Test-PhoneTcpEndpoint $localIp $ip $port 450) {
             return @{ Endpoint = $mdnsEndpoint; PeerAddress = $ip; VerifySerial = $false }
+        }
+    }
+
+    # Fallback for routers (e.g. Xiaomi Wi-Fi) that drop/throttle multicast 224.0.0.251:
+    # Send RFC 6762 unicast-response (QU) mDNS queries strictly on-link via the physical WLAN address.
+    $excludeIps = @($gateways)
+    if ($cachedIpChecked) { $excludeIps += $cachedIpChecked }
+    foreach ($addr in $Network.addresses) {
+        $localIp = [string]$addr.ip
+        if (!$localIp) { continue }
+        $targets = Get-PhoneOnLinkTargets $addr $excludeIps
+        foreach ($batch in @(@($targets.Neighbors, 550), @($targets.Subnet, 950))) {
+            $ips = $batch[0]
+            $wait = [int]$batch[1]
+            if (!$ips -or !$ips.Count) { continue }
+            foreach ($uEndpoint in (Find-PhoneMdnsEndpointsUnicast $localIp $ips $WirelessDeviceSerial $wait)) {
+                if ($uEndpoint -notmatch '^(?<uip>\d{1,3}(?:\.\d{1,3}){3}):(?<uport>\d{1,5})$') { continue }
+                $uip = $Matches['uip']; $uport = [int]$Matches['uport']
+                if ($uport -lt 1 -or $uport -gt 65535) { continue }
+                if ($Wireless -and $uip -in $gateways) { continue }
+                if (!(Get-LocalWifiAddressForPeer $Network $uip)) { continue }
+                Confirm-PhoneWirelessDebuggingPeer $Wireless $uip
+                if (Test-PhoneTcpEndpoint $localIp $uip $uport 450) {
+                    return @{ Endpoint = $uEndpoint; PeerAddress = $uip; VerifySerial = $false }
+                }
+            }
         }
     }
 }

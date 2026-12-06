@@ -61,13 +61,17 @@ function Test-PhoneTcpEndpoint([string]$LocalAddress, [string]$PeerAddress, [int
     }
 }
 
-function Find-PhoneMdnsEndpoints([int[]]$InterfaceIndices, [string]$Serial, [int]$WaitMs = 1600) {
-    if (!$InterfaceIndices.Count -or !$Serial) { return @() }
+function Ensure-PhoneMdnsBrowser {
     if (!('PhoneMdnsBrowser' -as [type])) {
         $browserSource = Join-Path $PSScriptRoot 'PhoneMdnsBrowser.cs'
-        if (!(Test-Path -LiteralPath $browserSource -PathType Leaf)) { return @() }
+        if (!(Test-Path -LiteralPath $browserSource -PathType Leaf)) { return $false }
         Import-PhoneHubCachedAssembly -Name 'PhoneMdnsBrowser' -SourcePaths @($browserSource)
     }
+    return $true
+}
+
+function Find-PhoneMdnsEndpoints([int[]]$InterfaceIndices, [string]$Serial, [int]$WaitMs = 1600) {
+    if (!$InterfaceIndices.Count -or !$Serial -or !(Ensure-PhoneMdnsBrowser)) { return @() }
     $found = [Collections.Generic.List[string]]::new()
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($ifIndex in ($InterfaceIndices | Sort-Object -Unique)) {
@@ -79,6 +83,54 @@ function Find-PhoneMdnsEndpoints([int[]]$InterfaceIndices, [string]$Serial, [int
         } catch {}
     }
     return ,$found.ToArray()
+}
+
+function Find-PhoneMdnsEndpointsUnicast([string]$LocalAddress, [string[]]$TargetIps, [string]$Serial, [int]$WaitMs = 900) {
+    if (!$LocalAddress -or !$TargetIps.Count -or !$Serial -or !(Ensure-PhoneMdnsBrowser)) { return @() }
+    try {
+        return ,([PhoneMdnsBrowser]::FindAdbEndpointsUnicast($LocalAddress, [string[]]@($TargetIps), $Serial, $WaitMs))
+    } catch {
+        return @()
+    }
+}
+
+function Get-PhoneOnLinkTargets($AddressInfo, [string[]]$ExcludeIps) {
+    $skip = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if ($AddressInfo.ip) { $null = $skip.Add([string]$AddressInfo.ip) }
+    foreach ($ex in $ExcludeIps) { if ($ex) { $null = $skip.Add($ex) } }
+
+    $neighbors = [Collections.Generic.List[string]]::new()
+    try {
+        $entries = Get-NetNeighbor -InterfaceIndex ([int]$AddressInfo.index) -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.State -in @('Reachable', 'Stale', 'Delay', 'Probe') }
+        foreach ($entry in $entries) {
+            $ip = [string]$entry.IPAddress
+            if ($ip -and !$skip.Contains($ip) -and $ip -notmatch '^(224\.|225\.|239\.|255\.|169\.254\.)' -and !$ip.EndsWith('.255')) {
+                $null = $skip.Add($ip)
+                $neighbors.Add($ip)
+            }
+        }
+    } catch {}
+
+    $subnet = [Collections.Generic.List[string]]::new()
+    $localObj = $null
+    if ([Net.IPAddress]::TryParse([string]$AddressInfo.ip, [ref]$localObj)) {
+        $bytes = $localObj.GetAddressBytes()
+        if ($bytes.Length -eq 4) {
+            $prefix = [Math]::Max(24, [Math]::Min(30, [int]$AddressInfo.prefix))
+            $hostBits = 32 - $prefix
+            $count = [int]([Math]::Pow(2, $hostBits)) - 2
+            $ipInt = ([uint32]$bytes[0] -shl 24) -bor ([uint32]$bytes[1] -shl 16) -bor ([uint32]$bytes[2] -shl 8) -bor [uint32]$bytes[3]
+            $mask = [uint32](0xFFFFFFFFu -shl $hostBits)
+            $netInt = $ipInt -band $mask
+            for ($offset = 1; $offset -le $count; $offset++) {
+                $v = $netInt + [uint32]$offset
+                $cand = "$(($v -shr 24) -band 0xFF).$(($v -shr 16) -band 0xFF).$(($v -shr 8) -band 0xFF).$($v -band 0xFF)"
+                if (!$skip.Contains($cand)) { $subnet.Add($cand) }
+            }
+        }
+    }
+    return @{ Neighbors = $neighbors.ToArray(); Subnet = $subnet.ToArray() }
 }
 
 function Save-PhoneSyncSessionState([string]$Status, [int]$ProcessId, [string]$PeerAddress, [string[]]$Selector,
