@@ -10,6 +10,7 @@ $launcher = Join-Path $PSScriptRoot 'Start-PhoneClipboard.ps1'
 $filesScript = Join-Path $PSScriptRoot 'PhoneFiles.ps1'
 $sessionScript = Join-Path $PSScriptRoot 'PhoneSession.ps1'
 $notificationScript = Join-Path $PSScriptRoot 'PhoneNotifications.ps1'
+$hotspotSetupScript = Join-Path $PSScriptRoot 'Test-PhoneHotspot.ps1'
 . $sessionScript
 
 function Get-ClipboardStatus { (Get-PhoneSyncSession).Status }
@@ -154,6 +155,8 @@ try {
         $recentMenu.Text = if ($count -gt 0) { "最近消息 ($count)" } else { '最近消息' }
     })
 } catch { Write-Warning "消息弹窗同步启动失败：$($_.Exception.Message)" }
+$hotspotSetup = $menu.Items.Add('插 USB 一键拉起热点组件')
+$hotspotSetup.ToolTipText = '电脑连手机热点并插上 USB 后点击，自动部署并配对手机端热点组件'
 $quit = $menu.Items.Add('退出手机互通')
 $icon.ContextMenuStrip = $menu
 $context = [Windows.Forms.ApplicationContext]::new()
@@ -167,6 +170,7 @@ $script:currentSession = $null
 $script:currentSessionKey = ''
 $script:notifyJob = $null
 $script:nextNotify = [DateTime]::UtcNow
+$script:hotspotSetupJob = $null
 
 function Set-TrayStatus([string]$Label) {
     if ($script:worker -and $script:worker.HasExited) {
@@ -264,6 +268,67 @@ Read-PhoneNotificationsRaw $Session 3000
     $script:nextNotify = [DateTime]::UtcNow.AddMilliseconds(1200)
 }
 
+function Start-HotspotSetup {
+    if ($script:hotspotSetupJob) { return }
+    if (!(Test-Path -LiteralPath $hotspotSetupScript -PathType Leaf)) {
+        [Windows.Forms.MessageBox]::Show('找不到热点部署脚本 Test-PhoneHotspot.ps1。', '手机互通', 'OK', 'Warning') | Out-Null
+        return
+    }
+    $start = [Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $cmd = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; & '$($hotspotSetupScript.Replace("'", "''"))' -Mode Setup"
+    foreach ($argument in @('-NoLogo', '-NoProfile', '-Command', $cmd)) {
+        $start.ArgumentList.Add($argument)
+    }
+    try {
+        $proc = [Diagnostics.Process]::Start($start)
+        $script:hotspotSetupJob = @{
+            Process = $proc
+            OutTask = $proc.StandardOutput.ReadToEndAsync()
+            ErrTask = $proc.StandardError.ReadToEndAsync()
+        }
+        $hotspotSetup.Enabled = $false
+        $hotspotSetup.Text = '正在通过 USB 拉起热点组件…'
+        $icon.ShowBalloonTip(3000, '手机互通', '正在通过 USB 拉起手机端热点组件，请稍候…', [Windows.Forms.ToolTipIcon]::Info)
+    } catch {
+        [Windows.Forms.MessageBox]::Show("无法启动热点组件部署：$($_.Exception.Message)", '手机互通', 'OK', 'Warning') | Out-Null
+    }
+}
+
+function Update-HotspotSetup {
+    $job = $script:hotspotSetupJob
+    if (!$job -or !$job.Process.HasExited) { return }
+    $script:hotspotSetupJob = $null
+    $hotspotSetup.Enabled = $true
+    $hotspotSetup.Text = '插 USB 一键拉起热点组件'
+    $code = $job.Process.ExitCode
+    $stdout = ''
+    $stderr = ''
+    try {
+        if ($job.OutTask.Wait(500)) { $stdout = $job.OutTask.Result }
+        if ($job.ErrTask.Wait(500)) { $stderr = $job.ErrTask.Result }
+    } catch {}
+    finally { $job.Process.Dispose() }
+
+    if ($code -eq 0) {
+        $icon.ShowBalloonTip(4000, '手机互通', '手机端热点组件已就绪并完成配对，现在可以拔掉 USB 线。', [Windows.Forms.ToolTipIcon]::Info)
+        $script:nextProbe = [DateTime]::UtcNow
+        Start-WirelessClipboard
+    } else {
+        $raw = ($stderr + "`n" + $stdout).Trim()
+        $lines = @($raw -split '\r?\n' | Where-Object { $_ -and $_ -notmatch '^\s*(At line:|所在位置|\+|CategoryInfo|FullyQualifiedErrorId)' })
+        $detail = if ($lines.Count) { ($lines | Select-Object -First 4) -join "`n" } else { "退出码 $code" }
+        [Windows.Forms.MessageBox]::Show(
+            "拉起热点组件失败，请确认电脑已连接手机热点且手机已插上 USB 并开启 USB 调试：`n`n$detail",
+            '手机互通', 'OK', 'Warning') | Out-Null
+    }
+}
+
 function Open-Hub {
     Open-PhoneFiles
     Start-WirelessClipboard
@@ -274,6 +339,7 @@ $timer.Add_Tick({
     if ($script:connectAfterStop) { Start-WirelessClipboard }
     Update-TrayStatus
     Update-PhoneNotifications
+    Update-HotspotSetup
 })
 $browse.Add_Click({ Open-Hub })
 $icon.Add_MouseClick({
@@ -281,6 +347,7 @@ $icon.Add_MouseClick({
     if ($mouse.Button -eq [Windows.Forms.MouseButtons]::Left) { Open-Hub }
 })
 $connect.Add_Click({ Start-WirelessClipboard })
+$hotspotSetup.Add_Click({ Start-HotspotSetup })
 $quit.Add_Click({
     $script:quitRequested = $true
     $context.ExitThread()
@@ -323,6 +390,10 @@ try {
         $script:filesWindow.Dispose()
     }
     if ($script:worker) { $script:worker.Dispose() }
+    if ($script:hotspotSetupJob) {
+        if (!$script:hotspotSetupJob.Process.HasExited) { try { $script:hotspotSetupJob.Process.Kill() } catch {} }
+        $script:hotspotSetupJob.Process.Dispose()
+    }
     if ($script:probe) { $script:probe.Worker.Dispose() }
     if ($script:notifyJob) { $script:notifyJob.Worker.Dispose() }
     $statusSpace.Dispose()
